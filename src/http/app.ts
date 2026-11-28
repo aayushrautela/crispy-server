@@ -42,6 +42,7 @@ import { ProfileLocalService } from '../modules/profiles/profile-local.service.j
 import { ProfilePinService } from '../modules/profiles/profile-pin.service.js';
 import { registerTasteProfileRoutes } from './routes/taste-profile.routes.js';
 import { registerWatchRoutes } from './routes/watch.js';
+import { registerBehaviorEventsRoutes } from './routes/behavior-events.routes.js';
 import { registerAccountPublicRoutes } from './routes/account-public.routes.js';
 import { registerInternalAppsRoutes } from './routes/internal-apps.routes.js';
 import { DefaultAppSelfService } from '../modules/apps/app-self.service.js';
@@ -249,6 +250,7 @@ export async function buildApp() {
   await registerMetadataRoutes(app);
   await registerBrowseRoutes(app);
   await registerWatchRoutes(app, { profilePinService, profileService });
+  await registerBehaviorEventsRoutes(app, { profilePinService, profileService });
   await registerTasteProfileRoutes(app);
   const internalAppsDeps = buildInternalAppsRoutesDependencies(appAuthDeps);
   await registerAdminApiRoutes(app);

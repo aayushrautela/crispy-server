@@ -43,6 +43,39 @@ import { requireProfileUnlock } from '../plugins/profile-unlock-guard.js';
 import { redis } from '../../lib/redis.js';
 import { HttpError } from '../../lib/errors.js';
 import { ProfileLocalService } from '../../modules/profiles/profile-local.service.js';
+import { WatchEventRepository } from '../../modules/watch/watch-event.repo.js';
+
+// Routine progress reports only update the coalesced resume point in Redis /
+// watch_state. Everything else is a meaningful lifecycle event worth keeping
+// in the durable log. Unknown event types are recorded, not silently dropped.
+const ROUTINE_PLAYBACK_EVENTS = new Set([
+  'playback_progress_snapshot',
+  'playback_progress',
+  'playback_heartbeat',
+  'progress',
+  'heartbeat',
+  'position_update',
+]);
+
+function behaviorText(value: unknown): string | null {
+  return typeof value === 'string' && value.trim() ? value.trim() : null;
+}
+
+function behaviorInteger(value: unknown): number | null {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return null;
+  return Math.trunc(value);
+}
+
+function behaviorSource(payload: Record<string, unknown> | undefined) {
+  const p = payload ?? {};
+  return {
+    sessionId: behaviorText(p.sessionId),
+    sourceKind: behaviorText(p.sourceKind) ?? behaviorText(p.source),
+    sourceKey: behaviorText(p.sourceKey) ?? behaviorText(p.railKey) ?? behaviorText(p.listKey),
+    rank: behaviorInteger(p.rank ?? p.position),
+    viewId: behaviorText(p.viewId),
+  };
+}
 
 export interface WatchRoutesDeps {
   profilePinService?: {
@@ -128,6 +161,7 @@ export async function registerWatchRoutes(
   const contentIdentityService = new ContentIdentityService();
   const contentIdentityRepo = new ContentIdentityRepository();
   const episodicFollowService = new EpisodicFollowService();
+  const watchEventRepo = new WatchEventRepository();
   const { profilePinService } = deps;
   const profileService = deps.profileService ?? new ProfileLocalService();
   const patWatchReadRateLimitService = deps.patWatchReadRateLimitService ?? defaultPatWatchReadRateLimitService;
@@ -135,6 +169,34 @@ export async function registerWatchRoutes(
   async function assertProfileUnlocked(request: FastifyRequest, profileId: string) {
     if (!profilePinService) return;
     await requireProfileUnlock(request, profileId, { profilePinService });
+  }
+
+  // Explicit preferences are meaningful events. Recording is best-effort: a
+  // logging failure must never block the underlying watch mutation.
+  async function recordExplicitAction(input: {
+    accountId: string | null | undefined;
+    profileId: string;
+    eventType: string;
+    itemId: string;
+    titleItemId?: string;
+    mediaType: string;
+    occurredAt?: string | null;
+    payload?: Record<string, unknown>;
+  }): Promise<void> {
+    try {
+      await withDbClient((client) => watchEventRepo.appendWatchEvent(client, {
+        accountId: input.accountId ?? undefined,
+        profileId: input.profileId,
+        itemId: input.itemId,
+        titleItemId: input.titleItemId ?? input.itemId,
+        mediaType: input.mediaType,
+        eventType: input.eventType,
+        occurredAt: input.occurredAt ?? new Date().toISOString(),
+        payload: input.payload ?? {},
+      }));
+    } catch (err) {
+      logger.error({ err, profileId: input.profileId, eventType: input.eventType }, 'failed to append explicit watch action event');
+    }
   }
 
   async function assertProfileOwned(authSubject: string | null | undefined, profileId: string): Promise<void> {
@@ -212,6 +274,7 @@ export async function registerWatchRoutes(
       },
       'watch/events received',
     );
+    const occurredAt = typeof body.occurredAt === 'string' ? body.occurredAt : new Date().toISOString();
     await getPlaybackProgressBuffer(localUserWatchService).bufferProgress({
       accountId: actor.authSubject!,
       profileId,
@@ -223,8 +286,31 @@ export async function registerWatchRoutes(
       progressBps: null,
       seasonNumber,
       episodeNumber,
-      lastActivityAt: typeof body.occurredAt === 'string' ? body.occurredAt : new Date().toISOString(),
+      lastActivityAt: occurredAt,
     });
+    const eventType = behaviorText(body.eventType);
+    if (eventType && !ROUTINE_PLAYBACK_EVENTS.has(eventType.toLowerCase())) {
+      try {
+        await withDbClient((client) => watchEventRepo.appendWatchEvent(client, {
+          accountId: actor.authSubject,
+          profileId,
+          itemId: decodePublicItemId(effectiveItemId),
+          titleItemId,
+          mediaType: effectiveMediaType,
+          seasonNumber,
+          episodeNumber,
+          eventType: eventType.toLowerCase(),
+          occurredAt,
+          positionSeconds: typeof body.positionSeconds === 'number' ? body.positionSeconds : null,
+          durationSeconds: typeof body.durationSeconds === 'number' ? body.durationSeconds : null,
+          clientEventId: behaviorText(body.clientEventId),
+          ...behaviorSource(body.payload as Record<string, unknown> | undefined),
+          payload: body.payload ?? {},
+        }));
+      } catch (err) {
+        logger.error({ err, profileId, eventType }, 'failed to append watch lifecycle event');
+      }
+    }
     return mutation({ accepted: true, mode: 'synchronous' as const });
   });
 
@@ -582,14 +668,27 @@ export async function registerWatchRoutes(
         effectiveMediaType = 'episode';
       }
     }
+    const occurredAt = typeof body.occurredAt === 'string' ? body.occurredAt : undefined;
     const outcome = await localUserWatchService.markWatched({
       accountId: actor.authSubject!,
       profileId,
       itemId: effectiveItemId,
       titleItemId: effectiveItemId,
       mediaType: effectiveMediaType,
-      occurredAt: typeof body.occurredAt === 'string' ? body.occurredAt : undefined,
+      occurredAt,
     });
+    if (outcome.accepted) {
+      await recordExplicitAction({
+        accountId: actor.authSubject,
+        profileId,
+        eventType: 'mark_watched',
+        itemId: decodePublicItemId(effectiveItemId),
+        titleItemId: decodePublicItemId(effectiveItemId),
+        mediaType: effectiveMediaType,
+        occurredAt,
+        payload: body.payload ?? {},
+      });
+    }
     return watchMutation(outcome);
   });
 
@@ -614,14 +713,27 @@ export async function registerWatchRoutes(
         effectiveMediaType = 'episode';
       }
     }
+    const occurredAt = typeof body.occurredAt === 'string' ? body.occurredAt : undefined;
     const outcome = await localUserWatchService.unmarkWatched({
       accountId: actor.authSubject!,
       profileId,
       itemId: effectiveItemId,
       titleItemId: effectiveItemId,
       mediaType: effectiveMediaType,
-      occurredAt: typeof body.occurredAt === 'string' ? body.occurredAt : undefined,
+      occurredAt,
     });
+    if (outcome.accepted) {
+      await recordExplicitAction({
+        accountId: actor.authSubject,
+        profileId,
+        eventType: 'unmark_watched',
+        itemId: decodePublicItemId(effectiveItemId),
+        titleItemId: decodePublicItemId(effectiveItemId),
+        mediaType: effectiveMediaType,
+        occurredAt,
+        payload: body.payload ?? {},
+      });
+    }
     return watchMutation(outcome);
   });
 
@@ -647,6 +759,14 @@ export async function registerWatchRoutes(
       titleItemId: decodePublicItemId(publicTitleItemId),
       mediaType: resolvedMediaType,
     });
+    await recordExplicitAction({
+      accountId: actor.authSubject,
+      profileId,
+      eventType: 'watchlist_put',
+      itemId,
+      titleItemId: decodePublicItemId(publicTitleItemId),
+      mediaType: resolvedMediaType,
+    });
     return mutation({ accepted: true, mode: 'synchronous' as const });
   });
 
@@ -658,10 +778,21 @@ export async function registerWatchRoutes(
     await assertProfileOwned(actor.authSubject, profileId);
     await assertProfileUnlocked(request, profileId);
     const itemId = assertPublicItemId(params.itemId);
+    const resolvedMediaType = await withDbClient(async (client) => {
+      const contentItem = await contentIdentityRepo.findContentItemById(client, itemId);
+      return toPlayableMediaType(contentItem?.entityType ?? 'movie');
+    });
     await localUserWatchService.deleteListItem({
       accountId: actor.authSubject!,
       profileId,
       itemId,
+    });
+    await recordExplicitAction({
+      accountId: actor.authSubject,
+      profileId,
+      eventType: 'watchlist_remove',
+      itemId,
+      mediaType: resolvedMediaType,
     });
     return mutation({ accepted: true, mode: 'synchronous' as const });
   });
@@ -679,12 +810,22 @@ export async function registerWatchRoutes(
       const contentItem = await contentIdentityRepo.findContentItemById(client, itemId);
       return toPlayableMediaType(contentItem?.entityType ?? 'movie');
     });
+    const liked = body.liked ?? null;
     await localUserWatchService.setRating({
       accountId: actor.authSubject!,
       profileId,
       itemId,
       mediaType: resolvedMediaType,
-      liked: body.liked ?? null,
+      liked,
+    });
+    await recordExplicitAction({
+      accountId: actor.authSubject,
+      profileId,
+      eventType: 'rating_put',
+      itemId,
+      mediaType: resolvedMediaType,
+      occurredAt: typeof body.occurredAt === 'string' ? body.occurredAt : undefined,
+      payload: { ...(body.payload ?? {}), liked },
     });
     return mutation({ accepted: true, mode: 'synchronous' as const });
   });
@@ -697,10 +838,21 @@ export async function registerWatchRoutes(
     await assertProfileOwned(actor.authSubject, profileId);
     await assertProfileUnlocked(request, profileId);
     const itemId = assertPublicItemId(params.itemId);
+    const resolvedMediaType = await withDbClient(async (client) => {
+      const contentItem = await contentIdentityRepo.findContentItemById(client, itemId);
+      return toPlayableMediaType(contentItem?.entityType ?? 'movie');
+    });
     await localUserWatchService.deleteRating({
       accountId: actor.authSubject!,
       profileId,
       itemId,
+    });
+    await recordExplicitAction({
+      accountId: actor.authSubject,
+      profileId,
+      eventType: 'rating_remove',
+      itemId,
+      mediaType: resolvedMediaType,
     });
     return mutation({ accepted: true, mode: 'synchronous' as const });
   });
